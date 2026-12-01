@@ -1,4 +1,4 @@
-# Goggles Link (`dji-goggles-link`)
+# Goggles 3 Desktop Link (`goggles-link`)
 
 Mirror or extend a **Windows** or **Linux** desktop into **DJI Goggles 3** over USB‑C, with head tracking — packaged as a standalone Rust application with zero external prerequisites required from the user.
 
@@ -53,7 +53,7 @@ The Windows build is a **single standalone installer (`GogglesLink-Setup.exe`)**
 - Automatic **Microsoft in-box WinUSB binding** via Win32 SetupAPI when connecting to the goggles (`MI_04` for DUML and `MI_02` for ADB) + `%USERPROFILE%\.android\adb_usb.ini` registration (`0x2CA3`)
 
 ### Install & Run (Windows)
-1. Download **`GogglesLink-Setup.exe`** from [Releases](https://github.com/Rockthecasbahh/Linux-dji-goggles-link/releases) and run it (Administrator prompt installs the app and bundled 100 Hz Virtual Display Driver).
+1. Download **`GogglesLink-Setup.exe`** from [Releases](https://github.com/Rockthecasbahh/Goggles-3-Desktop-link/releases) and run it (Administrator prompt installs the app and bundled 100 Hz Virtual Display Driver).
 2. Power on your **DJI Goggles 3** and connect them to a **USB‑C data port** on your PC.
 3. Launch **Goggles Link** from the Start Menu or Desktop:
    - Confirm the top USB status line shows **`● USB: DJI Goggles 3 detected`**.
