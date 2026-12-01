@@ -1,0 +1,32 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Inno Setup
+        run: choco install innosetup -y
+
+      - name: Test & Package Windows Installer
+        shell: pwsh
+        run: |
+          cargo test
+          .\scripts\package-windows.ps1
+          $hash = (Get-FileHash dist\GogglesLink-Setup.exe -Algorithm SHA256).Hash.ToLower()
+          "$hash  GogglesLink-Setup.exe" | Set-Content -Encoding ascii dist\SHA256SUMS-windows.txt
+
+      - name: Upload Windows release assets
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/GogglesLink-Setup.exe
+            dist/SHA256SUMS-windows.txt

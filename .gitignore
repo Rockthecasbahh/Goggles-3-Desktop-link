@@ -1,0 +1,22 @@
+# Rust build output
+/target
+
+# Self-contained release output (built by scripts/package.sh and scripts/package-windows.ps1)
+/dist/
+
+# AppImage tooling (downloaded by scripts/make-appimage.sh)
+/packaging/appimagetool-*.AppImage
+/packaging/appdir/
+
+# Goggles-side receiver: kept in-tree (embedded into the binary), but do not
+# re-commit anything that isn't a pinned natartos PR #5 build.
+/vendor/goggles-mods/dist/*.log
+
+# Local scratch
+/work/
+*.h264
+*.mp4
+*.png
+# Keep the packaging icons (needed by Inno Setup and AppImage).
+!packaging/icon/*.png
+!packaging/icon/*.ico
