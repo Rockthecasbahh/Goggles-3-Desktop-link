@@ -45,7 +45,7 @@ if [ ! -x "$PREFIX/bin/ffmpeg" ]; then
         --enable-demuxer=rawvideo,lavfi \
         --enable-muxer=h264,null,image2 \
         --enable-encoder=h264_nvenc,h264_vaapi,libx264 \
-        --enable-decoder=rawvideo,h264 \
+        --enable-decoder=rawvideo,h264,wrapped_avframe \
         --enable-parser=h264 \
         --enable-filter=scale,pad,format,null,fps,testsrc2 \
         --enable-indev=xcbgrab,lavfi \

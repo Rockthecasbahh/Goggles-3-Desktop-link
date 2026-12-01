@@ -19,6 +19,8 @@ use crate::encoder::{self, Capture, CaptureTarget, Encoder};
 use crate::ep::{self, Pose};
 use crate::opentrack::OpentrackForwarder;
 
+const CONNECTING_SPLASH_H264: &[u8] = include_bytes!("../packaging/splash/connecting.h264");
+
 #[derive(Debug, thiserror::Error)]
 pub enum StreamError {
     #[error("the goggles stopped answering ({0})")]
@@ -167,6 +169,7 @@ fn reader_loop(
 fn session(
     cfg: &StreamConfig,
     cmd: &[String],
+    #[cfg(target_os = "linux")] gst_cmd: Option<(&[String], bool)>,
     capture_label: &str,
     encoder_label: &str,
     fps: u16,
@@ -193,6 +196,22 @@ fn session(
         sock.write_all(&ep::ctrl_msg(ep::EP_OP_HEADTRACK, Some(1)))
             .map_err(|e| StreamError::GogglesLost(e.to_string()))?;
     }
+    // Immediately display the animated orange "Connecting" splash inside the goggles
+    // while desktop capture & H.264 encoder warm up (VC8000D decodes on the first IDR).
+    {
+        let mut sp = AccessUnitSplitter::new(4 << 20);
+        if let Ok(mut aus) = sp.feed(CONNECTING_SPLASH_H264) {
+            aus.extend(sp.flush());
+            for (i, au) in aus.iter().take(12).enumerate() {
+                let _ = sock.write_all(&ep::video_msg(
+                    au,
+                    (i as u64) * 50_000,
+                    is_idr(au),
+                    ep::EP_CODEC_H264,
+                ));
+            }
+        }
+    }
 
     let opentrack = Arc::new(OpentrackForwarder::new(cfg.opentrack_port));
     let stats = Arc::new(Stats::new());
@@ -205,6 +224,9 @@ fn session(
         move || reader_loop(reader_sock, stats, opentrack, reader_stop)
     });
 
+    #[cfg(target_os = "linux")]
+    let mut gst_child: Option<std::process::Child> = None;
+
     let mut command = Command::new(&cmd[0]);
     command
         .args(&cmd[1..])
@@ -213,12 +235,43 @@ fn session(
         .stderr(Stdio::piped());
     crate::paths::hide_console(&mut command);
 
+    #[cfg(target_os = "linux")]
+    if let Some((gcmd, is_bundled)) = gst_cmd {
+        use std::os::unix::process::CommandExt;
+        let mut g = Command::new(&gcmd[0]);
+        g.args(&gcmd[1..])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if is_bundled {
+            g.envs(crate::paths::bundled_env());
+        }
+        if let Some(pw_fd) = cfg.target.pipewire_fd {
+            // Clear FD_CLOEXEC in the child right before exec so pipewiresrc can use fd=<pw_fd>.
+            unsafe {
+                g.pre_exec(move || {
+                    let flags = libc::fcntl(pw_fd, libc::F_GETFD);
+                    if flags >= 0 {
+                        libc::fcntl(pw_fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC);
+                    }
+                    Ok(())
+                });
+            }
+        }
+        let mut spawned = g
+            .spawn()
+            .map_err(|e| StreamError::Stream(format!("gst-launch-1.0: {e}")))?;
+        if let Some(gout) = spawned.stdout.take() {
+            command.stdin(Stdio::from(gout));
+        }
+        gst_child = Some(spawned);
+    }
+
     let mut child = command
         .spawn()
         .map_err(|e| StreamError::Stream(e.to_string()))?;
     let mut stdout = child.stdout.take().expect("stdout piped");
 
-    // Watchdog thread so user_stop unblocks stdout.read() promptly by killing ffmpeg.exe.
+    // Watchdog thread so user_stop unblocks stdout.read() promptly by killing ffmpeg.
     let child_killed = Arc::new(AtomicBool::new(false));
     let mut splitter = AccessUnitSplitter::new(4 << 20);
     let t0 = Instant::now();
@@ -243,6 +296,8 @@ fn session(
         let watcher_done = Arc::clone(&watcher_done);
         let child_killed = Arc::clone(&child_killed);
         let child_id = child.id();
+        #[cfg(target_os = "linux")]
+        let gst_pid = gst_child.as_ref().map(|c| c.id());
         std::thread::spawn(move || {
             while !watcher_done.load(Ordering::Relaxed) {
                 if user_stop.load(Ordering::Relaxed) {
@@ -250,10 +305,24 @@ fn session(
                     if let Some(s) = &sock_for_watch {
                         let _ = s.shutdown(Shutdown::Both);
                     }
-                    let mut kill_cmd = Command::new("taskkill");
-                    kill_cmd.args(["/F", "/PID", &child_id.to_string()]);
-                    crate::paths::hide_console(&mut kill_cmd);
-                    let _ = kill_cmd.output();
+                    #[cfg(target_os = "windows")]
+                    {
+                        let mut kill_cmd = Command::new("taskkill");
+                        kill_cmd.args(["/F", "/PID", &child_id.to_string()]);
+                        crate::paths::hide_console(&mut kill_cmd);
+                        let _ = kill_cmd.output();
+                    }
+                    #[cfg(not(target_os = "windows"))]
+                    {
+                        let _ = Command::new("kill")
+                            .args(["-9", &child_id.to_string()])
+                            .output();
+                        if let Some(gpid) = gst_pid {
+                            let _ = Command::new("kill")
+                                .args(["-9", &gpid.to_string()])
+                                .output();
+                        }
+                    }
                     child_killed.store(true, Ordering::Relaxed);
                     break;
                 }
@@ -339,6 +408,21 @@ fn session(
         let _ = child.kill();
     }
     let _ = child.wait();
+    #[cfg(target_os = "linux")]
+    if let Some(mut gc) = gst_child {
+        let _ = gc.kill();
+        let _ = gc.wait();
+        if !user_stop.load(Ordering::Relaxed) {
+            if let Some(mut gerr) = gc.stderr.take() {
+                let mut e = String::new();
+                let _ = gerr.read_to_string(&mut e);
+                let trimmed = e.trim();
+                if !trimmed.is_empty() {
+                    warn!("gst-launch-1.0 stderr: {trimmed}");
+                }
+            }
+        }
+    }
     if !user_stop.load(Ordering::Relaxed) {
         if let Some(mut err) = child.stderr.take() {
             let mut e = String::new();
@@ -383,7 +467,7 @@ pub fn run(
     let pipelines = encoder::working_pipelines(
         &ffmpeg,
         cfg.source_test,
-        cfg.target,
+        &cfg.target,
         cfg.encoder,
         cfg.capture,
         |l| info!("{l}"),
@@ -408,17 +492,31 @@ pub fn run(
             cfg.source_test,
             fps,
             cfg.mbit,
-            cfg.target,
+            &cfg.target,
             cfg.keyframe_seconds,
             cfg.frames,
             enc,
             capture,
             "pipe:1",
         );
+        #[cfg(target_os = "linux")]
+        let gst_cmd: Option<(Vec<String>, bool)> = if !cfg.source_test && capture == Capture::PipeWire {
+            match (encoder::find_gst_launch(), cfg.target.pipewire_node) {
+                (Some((gst, is_bundled)), Some(node_id)) => Some((
+                    encoder::gst_pipewire_command(&gst, node_id, cfg.target.pipewire_fd, fps),
+                    is_bundled,
+                )),
+                _ => None,
+            }
+        } else {
+            None
+        };
         loop {
             let r = session(
                 cfg,
                 &cmd,
+                #[cfg(target_os = "linux")]
+                gst_cmd.as_ref().map(|(c, b)| (c.as_slice(), *b)),
                 capture.label(),
                 enc.label(),
                 fps,

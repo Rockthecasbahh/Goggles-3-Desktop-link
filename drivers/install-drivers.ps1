@@ -43,8 +43,10 @@ if (Test-Path $vddInf) {
     }
 
     # Check if Root\MttVDD is already installed; if not, create + install via nefconw.exe
-    $existing = & pnputil.exe /enum-devices /class Display 2>&1 | Out-String
-    if ($existing -notmatch "MTTVDD|Virtual Display Driver") {
+    $vddDevs = Get-PnpDevice -Class Display -ErrorAction SilentlyContinue | Where-Object {
+        $_.InstanceId -match "MTTVDD" -or ($_.FriendlyName -match "Virtual Display Driver" -and $_.FriendlyName -notmatch "SudoMaker")
+    }
+    if (-not $vddDevs) {
         if (Test-Path $nefcon) {
             Push-Location $vddDir
             & $nefcon install $vddInf "Root\MttVDD" 2>&1 | Out-Null
@@ -53,28 +55,22 @@ if (Test-Path $vddInf) {
         } else {
             & pnputil.exe /add-driver $vddInf /install 2>&1 | Out-Null
         }
+        $vddDevs = Get-PnpDevice -Class Display -ErrorAction SilentlyContinue | Where-Object {
+            $_.InstanceId -match "MTTVDD" -or ($_.FriendlyName -match "Virtual Display Driver" -and $_.FriendlyName -notmatch "SudoMaker")
+        }
     }
 
-    # Disable the virtual display device immediately so no ghost monitor appears until Extend Mode is activated.
-    $enumOut = & pnputil.exe /enum-devices /class Display 2>&1 | Out-String
-    $lines = $enumOut -split "`r?`n"
-    $curId = $null
-    $curDesc = ""
-    foreach ($ln in $lines) {
-        $t = $ln.Trim()
-        if ($t -eq "") {
-            if ($curId -and ($curId -match "MTTVDD" -or $curDesc -match "Virtual Display Driver")) {
-                & pnputil.exe /disable-device $curId 2>&1 | Out-Null
-            }
-            $curId = $null
-            $curDesc = ""
-            continue
+    # Keep the Virtual Display Driver permanently enabled in Device Manager so runtime
+    # Extend Screen toggles attach/detach the virtual monitor via CCD with zero UAC prompts.
+    foreach ($dev in $vddDevs) {
+        if ($dev.Problem -eq "CM_PROB_DISABLED" -or $dev.Status -ne "OK") {
+            Enable-PnpDevice -InstanceId $dev.InstanceId -Confirm:$false -ErrorAction SilentlyContinue | Out-Null
         }
-        if ($t -match "^Instance ID:\s*(.+)$") { $curId = $Matches[1].Trim() }
-        if ($t -match "^Device Description:\s*(.+)$") { $curDesc = $Matches[1].Trim() }
     }
-    if ($curId -and ($curId -match "MTTVDD" -or $curDesc -match "Virtual Display Driver")) {
-        & pnputil.exe /disable-device $curId 2>&1 | Out-Null
+    $appExe = Join-Path (Split-Path -Parent $driversDir) "goggles-link.exe"
+    if (Test-Path $appExe) {
+        & $appExe --enable-vdd 2>&1 | Out-Null
+        & $appExe --bind-connected-usb 2>&1 | Out-Null
     }
 }
 exit 0

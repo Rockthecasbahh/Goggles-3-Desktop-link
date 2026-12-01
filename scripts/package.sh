@@ -17,8 +17,12 @@ LIB="$DIST/lib"
 cargo build --release --manifest-path "$ROOT/Cargo.toml"
 
 rm -rf "$DIST"
-mkdir -p "$LIB/gst" "$LIB/xorg"
-cp "$ROOT/target/release/goggles-link" "$DIST/"
+mkdir -p "$LIB/gst" "$LIB/xorg" "$DIST/udev"
+cp "$ROOT/target/release/goggles-link" "$DIST/goggles-link.bin"
+chmod +x "$DIST/goggles-link.bin"
+cp "$ROOT/scripts/linux-launcher.sh" "$DIST/goggles-link"
+chmod +x "$DIST/goggles-link"
+cp "$ROOT/udev/99-dji-goggles.rules" "$DIST/udev/"
 
 warned=0
 
@@ -119,8 +123,17 @@ if [ -n "$GST_LAUNCH" ]; then
         [ -f "$GST_PLUGIN_DIR/libgst$p.so" ] && cp "$GST_PLUGIN_DIR/libgst$p.so" "$LIB/gst/" || true
     done
     # The plugin scanner helper is needed to load the plugins.
-    GST_SCANNER="/usr/lib/gstreamer-1.0/gst-plugin-scanner"
-    [ -x "$GST_SCANNER" ] && cp "$GST_SCANNER" "$LIB/gst/" || true
+    GST_SCANNER=""
+    for cand in \
+        /usr/lib/gstreamer-1.0/gst-plugin-scanner \
+        /usr/lib/x86_64-linux-gnu/gstreamer1.0/gstreamer-1.0/gst-plugin-scanner \
+        /usr/libexec/gstreamer-1.0/gst-plugin-scanner; do
+        if [ -x "$cand" ]; then
+            GST_SCANNER="$cand"
+            break
+        fi
+    done
+    [ -n "$GST_SCANNER" ] && cp "$GST_SCANNER" "$LIB/gst/" || true
     # deps of the plugins (e.g. libpipewire), excluding core libs
     for so in "$LIB"/gst/*.so; do
         [ -f "$so" ] && ldd "$so" 2>/dev/null | awk '/=> \//{print $3}' | sort -u | while read -r lib; do
@@ -133,6 +146,37 @@ if [ -n "$GST_LAUNCH" ]; then
         skip_lib "$lib" && continue
         [ -f "$lib" ] && cp -n "$lib" "$LIB/" 2>/dev/null || true
     done
+    # Bundle PipeWire SPA + client modules so bundled libpipewire-0.3 works across distros.
+    SPA_SRC="$(pkg-config --variable=plugindir libspa-0.2 2>/dev/null || true)"
+    [ -d "$SPA_SRC" ] || for cand in /usr/lib/x86_64-linux-gnu/spa-0.2 /usr/lib/spa-0.2 /usr/lib64/spa-0.2; do
+        [ -d "$cand" ] && SPA_SRC="$cand" && break
+    done
+    if [ -n "$SPA_SRC" ] && [ -d "$SPA_SRC/support" ]; then
+        mkdir -p "$LIB/spa-0.2/support"
+        cp -a "$SPA_SRC/support/"*.so "$LIB/spa-0.2/support/" 2>/dev/null || true
+        for so in "$LIB"/spa-0.2/support/*.so; do
+            [ -f "$so" ] && ldd "$so" 2>/dev/null | awk '/=> \//{print $3}' | sort -u | while read -r lib; do
+                skip_lib "$lib" && continue
+                [ -f "$lib" ] && cp -n "$lib" "$LIB/" 2>/dev/null || true
+            done
+        done
+    fi
+    PW_SRC="$(pkg-config --variable=moduledir libpipewire-0.3 2>/dev/null || true)"
+    [ -d "$PW_SRC" ] || for cand in /usr/lib/x86_64-linux-gnu/pipewire-0.3 /usr/lib/pipewire-0.3 /usr/lib64/pipewire-0.3; do
+        [ -d "$cand" ] && PW_SRC="$cand" && break
+    done
+    if [ -n "$PW_SRC" ] && [ -d "$PW_SRC" ]; then
+        mkdir -p "$LIB/pipewire-0.3"
+        for m in protocol-native client-node client-device adapter metadata session-manager rt; do
+            [ -f "$PW_SRC/libpipewire-module-$m.so" ] && cp -a "$PW_SRC/libpipewire-module-$m.so" "$LIB/pipewire-0.3/" || true
+        done
+        for so in "$LIB"/pipewire-0.3/*.so; do
+            [ -f "$so" ] && ldd "$so" 2>/dev/null | awk '/=> \//{print $3}' | sort -u | while read -r lib; do
+                skip_lib "$lib" && continue
+                [ -f "$lib" ] && cp -n "$lib" "$LIB/" 2>/dev/null || true
+            done
+        done
+    fi
 else
     echo "  ! gst-launch-1.0 not found — Wayland capture needs it"
     warned=1
@@ -141,12 +185,26 @@ fi
 echo "== bundling Xorg (100 Hz virtual display) =="
 # The real X server is /usr/lib/Xorg; /usr/bin/Xorg is a SUID wrapper that
 # rejects non-console users, so bundle the real binary.
-XORG_BIN="/usr/lib/Xorg"
-[ -x "$XORG_BIN" ] || XORG_BIN="$(command -v Xorg || true)"
+XORG_BIN=""
+for cand in /usr/lib/Xorg /usr/lib/xorg/Xorg "$(command -v Xorg || true)"; do
+    if [ -n "$cand" ] && [ -x "$cand" ]; then
+        XORG_BIN="$cand"
+        break
+    fi
+done
 bundle_bin "$XORG_BIN" "Xorg"
 bundle_bin "$(command -v xdpyinfo || true)" "xdpyinfo"
-if [ -f /usr/lib/xorg/modules/drivers/dummy_drv.so ]; then
-    cp /usr/lib/xorg/modules/drivers/dummy_drv.so "$LIB/xorg/"
+DUMMY_DRV=""
+for cand in \
+    /usr/lib/xorg/modules/drivers/dummy_drv.so \
+    /usr/lib/x86_64-linux-gnu/xorg/modules/drivers/dummy_drv.so; do
+    if [ -f "$cand" ]; then
+        DUMMY_DRV="$cand"
+        break
+    fi
+done
+if [ -n "$DUMMY_DRV" ]; then
+    cp "$DUMMY_DRV" "$LIB/xorg/"
 else
     echo "  ! xf86-video-dummy not found — virtual display needs it"
     warned=1

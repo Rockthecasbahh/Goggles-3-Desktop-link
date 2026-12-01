@@ -1,5 +1,5 @@
 ; WinUSB driver INF for DJI Goggles 3 (VID 0x2CA3, PID 0x0020)
-; Binds Windows' inbox WinUSB driver to DUML (MI_04) and ADB (MI_03) interfaces.
+; Binds Windows' inbox WinUSB driver to the DUML control interface (MI_04).
 
 [Version]
 Signature   = "$Windows NT$"
@@ -13,7 +13,6 @@ DriverVer   = 12/01/2026,1.0.0.0
 
 [Standard.NTamd64]
 %DeviceNameDuml% = USB_Install, USB\VID_2CA3&PID_0020&MI_04
-%DeviceNameAdb%  = USB_Install, USB\VID_2CA3&PID_0020&MI_03
 
 [USB_Install]
 Include = winusb.inf
@@ -32,4 +31,3 @@ HKR,,DeviceInterfaceGUIDs,0x10000,"{9F543223-CCE0-49E1-8585-D9B8A4E6D613}"
 [Strings]
 ManufacturerName = "Goggles Link"
 DeviceNameDuml   = "DJI Goggles 3 (DUML Control)"
-DeviceNameAdb    = "DJI Goggles 3 (ADB Service)"

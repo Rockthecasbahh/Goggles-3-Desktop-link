@@ -16,9 +16,13 @@ use log::info;
 use crate::adb::Adb;
 
 pub const EP_PORT: u16 = 42420;
+const PROXY_PORT: u16 = 42421;
 
 const MODS: [&str; 3] = ["hook_overlay.so", "hook_menu.so", "mod_zuim_eyepiece.so"];
 const BRIDGE_REMOTE: &str = "/vendor/natartos/apps/eyepiece/eyepiece_bridge";
+const PROXY_REMOTE: &str = "/data/local/tmp/goggles_splash_proxy";
+const RECONNECTING_H264_REMOTE: &str = "/data/local/tmp/reconnecting.h264";
+const DISCONNECTED_H264_REMOTE: &str = "/data/local/tmp/disconnected.h264";
 const SELINUX_ADDRS: [&str; 2] = ["0x17b6648", "0x17e6888"];
 
 // Embedded goggles-side receiver (built from natartos PR #5 @ f51ba1d, AGPL-3.0).
@@ -28,6 +32,9 @@ const HOOK_MENU: &[u8] = include_bytes!("../vendor/goggles-mods/dist/hook_menu.s
 const MOD_ZUIM: &[u8] = include_bytes!("../vendor/goggles-mods/dist/mod_zuim_eyepiece.so");
 const EYEPIECE_BRIDGE: &[u8] = include_bytes!("../vendor/goggles-mods/dist/eyepiece_bridge");
 const INJECT_SH: &[u8] = include_bytes!("../vendor/goggles-mods/dist/inject.sh");
+const SPLASH_PROXY_BIN: &[u8] = include_bytes!("../vendor/goggles-mods/dist/goggles_splash_proxy");
+const RECONNECTING_H264: &[u8] = include_bytes!("../packaging/splash/reconnecting.h264");
+const DISCONNECTED_H264: &[u8] = include_bytes!("../packaging/splash/disconnected.h264");
 
 /// Write the embedded goggles-side receiver files into `dir`.
 pub fn write_dist(dir: &Path) -> std::io::Result<()> {
@@ -188,6 +195,15 @@ pub fn selinux_permissive(adb: &Adb) -> bool {
 }
 
 pub fn deploy(adb: &Adb) -> Result<(), String> {
+    // Fast-path reconnect: if bridge + splash proxy are already running on the goggles,
+    // just re-establish adb port forwarding without restarting dji_glasses.
+    let tcp_pre = adb.shell("cat /proc/net/tcp");
+    if tcp_pre.contains("0100007F:A5B4") && tcp_pre.contains("0100007F:A5B5") {
+        adb.forward_to(EP_PORT, PROXY_PORT).map_err(|e| e.to_string())?;
+        info!("Receiver & splash proxy already active on goggles — fast reconnected.");
+        return Ok(());
+    }
+
     info!("[1/6] SELinux permissive...");
     if !selinux_permissive(adb) {
         return Err(
@@ -225,7 +241,8 @@ pub fn deploy(adb: &Adb) -> Result<(), String> {
     ));
     info!("[5/6] inject loader into dji_glasses...");
     adb.shell(
-        "busybox pkill -9 eyepiece_bridge 2>/dev/null; \
+        "busybox pkill -9 goggles_splash_proxy 2>/dev/null; \
+         busybox pkill -9 eyepiece_bridge 2>/dev/null; \
          rm -f /data/local/tmp/natartos_inject.log /data/local/tmp/fb_stop /data/local/tmp/fb_override; \
          setsid sh /vendor/natartos/inject.sh </dev/null >/dev/null 2>&1 &",
     );
@@ -244,7 +261,21 @@ pub fn deploy(adb: &Adb) -> Result<(), String> {
     if !up {
         return Err("dji_glasses did not come up with the loader".to_string());
     }
-    info!("[6/6] start bridge + forward...");
+    info!("[6/6] start bridge + splash proxy + forward...");
+    // Push temporary on-goggles splash proxy + animated Reconnecting + Disconnected splash frames
+    let tmp_dir = std::env::temp_dir().join(format!("goggles-splash-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&tmp_dir);
+    let proxy_local = tmp_dir.join("goggles_splash_proxy");
+    let reconn_local = tmp_dir.join("reconnecting.h264");
+    let disconn_local = tmp_dir.join("disconnected.h264");
+    let proxy_staged = std::fs::write(&proxy_local, SPLASH_PROXY_BIN).is_ok()
+        && std::fs::write(&reconn_local, RECONNECTING_H264).is_ok()
+        && std::fs::write(&disconn_local, DISCONNECTED_H264).is_ok()
+        && adb.push(&proxy_local, PROXY_REMOTE).is_ok()
+        && adb.push(&reconn_local, RECONNECTING_H264_REMOTE).is_ok()
+        && adb.push(&disconn_local, DISCONNECTED_H264_REMOTE).is_ok();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
     adb.shell(&format!(
         "rm -f /data/local/tmp/eyepiece.lock /data/local/tmp/eyepiece.log; \
          setsid sh -c \"exec {} -l /data/local/tmp/eyepiece.log\" </dev/null >/dev/null 2>&1 &",
@@ -257,6 +288,22 @@ pub fn deploy(adb: &Adb) -> Result<(), String> {
             "bridge not listening on {EP_PORT}; see adb shell cat /data/local/tmp/eyepiece.log"
         ));
     }
+
+    if proxy_staged {
+        adb.shell(&format!(
+            "chmod 755 {PROXY_REMOTE}; chmod 644 {RECONNECTING_H264_REMOTE} {DISCONNECTED_H264_REMOTE}; \
+             setsid sh -c \"exec {PROXY_REMOTE}\" </dev/null >/dev/null 2>&1 &"
+        ));
+        std::thread::sleep(Duration::from_millis(500));
+        let tcp2 = adb.shell("cat /proc/net/tcp");
+        if tcp2.contains("0100007F:A5B5") {
+            adb.forward_to(EP_PORT, PROXY_PORT).map_err(|e| e.to_string())?;
+            info!("      bridge (42420) + splash proxy (42421) listening, port forwarded");
+            return Ok(());
+        }
+        info!("      splash proxy did not bind on {PROXY_PORT}; falling back to direct bridge");
+    }
+
     adb.forward(EP_PORT).map_err(|e| e.to_string())?;
     info!("      bridge listening on {EP_PORT}, port forwarded");
     Ok(())

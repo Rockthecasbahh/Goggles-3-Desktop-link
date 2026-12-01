@@ -30,9 +30,16 @@ pub enum GogglesError {
     NoAnswer,
     #[error("device went away mid-transfer (what a successful enable looks like)")]
     Gone,
+    #[cfg(target_os = "windows")]
     #[error(
         "WinUSB driver access denied or not installed for DJI Goggles 3 (VID_2CA3&PID_0020) — \
          run the Goggles Link installer or install the bundled WinUSB driver"
+    )]
+    Access,
+    #[cfg(not(target_os = "windows"))]
+    #[error(
+        "no write access to the goggles USB device - install the udev rule \
+         (udev/99-dji-goggles.rules) or run as root"
     )]
     Access,
 }

@@ -39,7 +39,10 @@ $StagedExe = Join-Path $StageDir "goggles-link.exe"
 Get-Process goggles-link -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $StagedExe } | Stop-Process -Force -ErrorAction SilentlyContinue
 $StagedAdb = Join-Path $LibDir "adb.exe"
 if (Test-Path $StagedAdb) {
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
     & $StagedAdb kill-server 2>&1 | Out-Null
+    $ErrorActionPreference = $prevEap
     Get-Process adb -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $StagedAdb } | Stop-Process -Force -ErrorAction SilentlyContinue
 }
 if (Test-Path $StageDir) {

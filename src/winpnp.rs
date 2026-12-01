@@ -1,3 +1,4 @@
+#![cfg(target_os = "windows")]
 //! Windows Plug-and-Play helpers using Win32 SetupAPI + CfgMgr32.
 //!
 //! Inspects DJI Goggles 3 USB interfaces (`VID_2CA3&PID_0020`) and binds

@@ -31,7 +31,9 @@ pub fn find_adb(explicit: Option<&str>) -> Result<String, AdbError> {
         .collect();
     for c in candidates {
         let mut cmd = Command::new(&c);
-        cmd.arg("version").env("ADB_MDNS", ADB_MDNS);
+        cmd.arg("version")
+            .env("ADB_MDNS", ADB_MDNS)
+            .envs(crate::paths::bundled_env());
         crate::paths::hide_console(&mut cmd);
         if let Ok(o) = cmd.output() {
             if o.status.success() {
@@ -59,7 +61,9 @@ impl Adb {
                 cmd.arg("-s").arg(s);
             }
         }
-        cmd.args(args).env("ADB_MDNS", ADB_MDNS);
+        cmd.args(args)
+            .env("ADB_MDNS", ADB_MDNS)
+            .envs(crate::paths::bundled_env());
         crate::paths::hide_console(&mut cmd);
         match cmd.output() {
             Ok(o) => o,
@@ -95,8 +99,13 @@ impl Adb {
     }
 
     pub fn forward(&self, port: u16) -> Result<(), AdbError> {
-        let spec = format!("tcp:{port}");
-        let o = self.run(&["forward", &spec, &spec], true);
+        self.forward_to(port, port)
+    }
+
+    pub fn forward_to(&self, local_port: u16, remote_port: u16) -> Result<(), AdbError> {
+        let local = format!("tcp:{local_port}");
+        let remote = format!("tcp:{remote_port}");
+        let o = self.run(&["forward", &local, &remote], true);
         if o.status.success() {
             Ok(())
         } else {
@@ -151,7 +160,8 @@ impl Adb {
         cmd.arg("-s")
             .arg(serial)
             .args(["shell", cmd_str])
-            .env("ADB_MDNS", ADB_MDNS);
+            .env("ADB_MDNS", ADB_MDNS)
+            .envs(crate::paths::bundled_env());
         crate::paths::hide_console(&mut cmd);
         match cmd.output() {
             Ok(o) => String::from_utf8_lossy(&o.stdout).to_string(),
@@ -161,17 +171,22 @@ impl Adb {
 
     pub fn kill_server(&self) {
         let mut cmd = Command::new(&self.path);
-        cmd.args(["kill-server"]).env("ADB_MDNS", ADB_MDNS);
+        cmd.args(["kill-server"])
+            .env("ADB_MDNS", ADB_MDNS)
+            .envs(crate::paths::bundled_env());
         crate::paths::hide_console(&mut cmd);
         let _ = cmd.output();
     }
 }
 
-/// Ensure `%USERPROFILE%\.android\adb_usb.ini` lists DJI's USB vendor ID (`0x2CA3`).
-/// Returns `true` if the file was created or updated.
+/// Ensure `~/.android/adb_usb.ini` (or `%USERPROFILE%\.android\adb_usb.ini`)
+/// lists DJI's USB vendor ID (`0x2CA3`). Returns `true` if created or updated.
 pub fn ensure_adb_usb_ini() -> bool {
-    let home = match std::env::var_os("USERPROFILE") {
-        Some(h) => std::path::PathBuf::from(h),
+    let home = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(std::path::PathBuf::from);
+    let home = match home {
+        Some(h) => h,
         None => return false,
     };
     let dir = home.join(".android");

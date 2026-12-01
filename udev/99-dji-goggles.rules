@@ -11,7 +11,7 @@
 # Then unplug and replug the goggles (or run `sudo udevadm trigger` again).
 
 # DJI Goggles 3 (and other DJI 2CA3:0020 products)
-SUBSYSTEM=="usb", ATTR{idVendor}=="2ca3", ATTR{idProduct}=="0020", MODE="0666"
+SUBSYSTEM=="usb", ATTR{idVendor}=="2ca3", ATTR{idProduct}=="0020", MODE="0666", TAG+="uaccess"
 
 # Generic Google/Android adb gadget, in case the goggles re-enumerate as one
-SUBSYSTEM=="usb", ATTR{idVendor}=="18d1", MODE="0666"
+SUBSYSTEM=="usb", ATTR{idVendor}=="18d1", MODE="0666", TAG+="uaccess"

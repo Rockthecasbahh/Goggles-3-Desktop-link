@@ -17,6 +17,8 @@
 *.h264
 *.mp4
 *.png
-# Keep the packaging icons (needed by Inno Setup and AppImage).
+# Keep the packaging icons (needed by Inno Setup and AppImage) and splash assets.
 !packaging/icon/*.png
 !packaging/icon/*.ico
+!packaging/splash/*.h264
+!packaging/splash/*.png
