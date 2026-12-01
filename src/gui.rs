@@ -317,6 +317,9 @@ impl GuiApp {
         let stop = Arc::new(AtomicBool::new(false));
         let worker_stop = Arc::clone(&stop);
         set_live_stats(None);
+        #[cfg(target_os = "windows")]
+        set_status(Status::WaitingForGoggles);
+        #[cfg(not(target_os = "windows"))]
         set_status(if cli.extend {
             Status::PreparingDisplay
         } else {
@@ -809,7 +812,7 @@ impl GuiApp {
                         if self.vdd_disabled {
                             ui.label(
                                 RichText::new(
-                                    "Virtual Display Driver is disabled in Device Manager. Run GogglesLink-Setup.exe once (or enable 'Virtual Display Driver' in Device Manager) to unlock instant zero-prompt Extend Screen.",
+                                    "Install via GogglesLink-Setup.exe once to enable automatic zero-prompt Extend Screen.",
                                 )
                                 .size(12.0)
                                 .color(GOLD_ACCENT),

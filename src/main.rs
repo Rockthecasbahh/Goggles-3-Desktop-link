@@ -183,10 +183,20 @@ pub struct Cli {
     #[arg(long, hide = true)]
     pub enable_vdd: bool,
 
-    /// Internal Windows helper: detach active MttVDD virtual display paths via CCD
+    /// Internal Windows helper: disable the MttVDD virtual display device via SetupAPI
     #[cfg(target_os = "windows")]
     #[arg(long, hide = true)]
-    pub detach_virtual_display: bool,
+    pub disable_vdd: bool,
+
+    /// Internal Windows helper: run as the GogglesLinkVdd Windows Service
+    #[cfg(target_os = "windows")]
+    #[arg(long, hide = true)]
+    pub vdd_service: bool,
+
+    /// Internal Windows helper: configure per-user ADB vendor ID (0x2CA3)
+    #[cfg(target_os = "windows")]
+    #[arg(long, hide = true)]
+    pub prepare_user: bool,
 
     /// Internal Windows helper: bind WinUSB to any currently connected DJI Goggles 3 interfaces
     #[cfg(target_os = "windows")]
@@ -235,14 +245,29 @@ fn main() {
     }
 
     #[cfg(target_os = "windows")]
-    if cli.detach_virtual_display {
+    if cli.disable_vdd {
         init_file_logger("goggles-link-vdd.log");
-        let _ = adb::ensure_adb_usb_ini();
-        if let Err(e) = virtual_display::detach_virtual_displays() {
-            log::error!("detach_virtual_displays failed: {e}");
-            eprintln!("detach_virtual_displays error: {e}");
+        if let Err(e) = virtual_display::disable_vdd_device() {
+            log::error!("disable_vdd_device failed: {e}");
+            eprintln!("disable_vdd error: {e}");
             std::process::exit(1);
         }
+        return;
+    }
+
+    #[cfg(target_os = "windows")]
+    if cli.vdd_service {
+        init_file_logger("goggles-link-vdd-service.log");
+        if let Err(e) = virtual_display::run_vdd_service() {
+            log::error!("run_vdd_service failed: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    #[cfg(target_os = "windows")]
+    if cli.prepare_user {
+        let _ = adb::ensure_adb_usb_ini();
         return;
     }
 
@@ -492,21 +517,17 @@ pub fn run_with_stop(cli: Cli, stop: Arc<AtomicBool>) -> Result<(), String> {
     };
 
     #[cfg(not(target_os = "linux"))]
-    let (_virtual_guard, target) = if cli.extend && cli.source != Source::Test {
-        set_status(Status::PreparingDisplay);
-        let (guard, mon) = virtual_display::VirtualDisplayGuard::activate_100hz()?;
-        let t = CaptureTarget {
-            output_idx: mon.index,
-            rect: Some((mon.x, mon.y, mon.width, mon.height)),
-        };
-        (Some(guard), t)
+    let target = if cli.extend && cli.source != Source::Test {
+        // On Windows, the virtual monitor spawns only after the goggles connect
+        // so Windows Display Settings never shows a second monitor while idle.
+        CaptureTarget::default()
     } else {
         let monitors = virtual_display::enumerate_monitors();
         let chosen = monitors
             .iter()
             .find(|m| m.index == cli.monitor)
             .or_else(|| monitors.first());
-        let t = match chosen {
+        match chosen {
             Some(m) => {
                 info!("Selected monitor {}: {}", m.index, m.label);
                 CaptureTarget {
@@ -519,8 +540,7 @@ pub fn run_with_stop(cli: Cli, stop: Arc<AtomicBool>) -> Result<(), String> {
                 }
             }
             None => CaptureTarget::default(),
-        };
-        (None, t)
+        }
     };
 
     // On Linux Wayland, open the appropriate PipeWire stream:
@@ -589,6 +609,24 @@ pub fn run_with_stop(cli: Cli, stop: Arc<AtomicBool>) -> Result<(), String> {
     }
 
     let fps = if cli.extend && cli.fps == 0 { 100 } else { cli.fps };
+    #[cfg(not(target_os = "linux"))]
+    let mut cfg = StreamConfig {
+        host: "127.0.0.1".to_string(),
+        port: deploy::EP_PORT,
+        source_test: cli.source == Source::Test,
+        target,
+        fps,
+        mbit: cli.mbit,
+        keyframe_seconds: cli.keyframe_seconds,
+        frames: cli.frames,
+        headtrack: cli.headtrack,
+        opentrack_port: cli.opentrack_port,
+        blind_seconds: cli.blind_seconds,
+        ffmpeg: cli.ffmpeg.clone(),
+        encoder: cli.encoder.as_deref().and_then(Encoder::from_arg),
+        capture: cli.capture.as_deref().and_then(Capture::from_arg),
+    };
+    #[cfg(target_os = "linux")]
     let cfg = StreamConfig {
         host: "127.0.0.1".to_string(),
         port: deploy::EP_PORT,
@@ -627,9 +665,25 @@ pub fn run_with_stop(cli: Cli, stop: Arc<AtomicBool>) -> Result<(), String> {
         if stop.load(Ordering::Relaxed) {
             return Ok(());
         }
+
+        #[cfg(not(target_os = "linux"))]
+        let _virtual_guard = if cli.extend && cli.source != Source::Test {
+            set_status(Status::PreparingDisplay);
+            let (guard, mon) = virtual_display::VirtualDisplayGuard::activate_100hz()?;
+            cfg.target = CaptureTarget {
+                output_idx: mon.index,
+                rect: Some((mon.x, mon.y, mon.width, mon.height)),
+            };
+            Some(guard)
+        } else {
+            None
+        };
+
         println!("Receiver is running. Starting the picture...");
 
         let r = stream::run(&cfg, &stop, on_picture(), on_stats());
+        #[cfg(not(target_os = "linux"))]
+        drop(_virtual_guard);
         match r {
             Ok(totals) => {
                 set_live_stats(None);
@@ -773,9 +827,16 @@ fn selfcheck(cli: &Cli) -> Result<(), String> {
             virtual_display::backend_summary()
         );
         #[cfg(target_os = "windows")]
-        println!(
-            "PASS  virtual display driver: installed (1920x1080 @ 100 Hz Extend Mode ready; drivers: {bundled_drv})"
-        );
+        {
+            let svc = if virtual_display::is_vdd_service_available() {
+                "GogglesLinkVdd helper service running — plug-and-play zero-prompt Extend Screen ready"
+            } else {
+                "ready (run as admin or install via GogglesLink-Setup.exe for zero-prompt service)"
+            };
+            println!(
+                "PASS  virtual display driver: installed (1920x1080 @ 100 Hz; {svc}; drivers: {bundled_drv})"
+            );
+        }
         #[cfg(not(any(target_os = "linux", target_os = "windows")))]
         println!("PASS  virtual display: ready");
     } else {
@@ -783,8 +844,8 @@ fn selfcheck(cli: &Cli) -> Result<(), String> {
         {
             if virtual_display::is_virtual_driver_disabled() {
                 println!(
-                    "WARN  virtual display driver: installed but DISABLED in Device Manager \
-                     (run GogglesLink-Setup.exe once or enable 'Virtual Display Driver' in Device Manager; drivers: {bundled_drv})"
+                    "WARN  virtual display driver: installed & disabled, and GogglesLinkVdd service is not running \
+                     (install via GogglesLink-Setup.exe once to enable zero-prompt plug-and-play Extend Screen; drivers: {bundled_drv})"
                 );
             } else {
                 println!(

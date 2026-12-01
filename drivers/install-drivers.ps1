@@ -42,6 +42,13 @@ if (Test-Path $vddInf) {
         }
     }
 
+    $appExe = Join-Path (Split-Path -Parent $driversDir) "goggles-link.exe"
+    if (Test-Path $appExe) {
+        # Stop existing GogglesLinkVdd service if upgrading over an older install
+        & sc.exe stop GogglesLinkVdd 2>&1 | Out-Null
+        Start-Sleep -Milliseconds 700
+    }
+
     # Check if Root\MttVDD is already installed; if not, create + install via nefconw.exe
     $vddDevs = Get-PnpDevice -Class Display -ErrorAction SilentlyContinue | Where-Object {
         $_.InstanceId -match "MTTVDD" -or ($_.FriendlyName -match "Virtual Display Driver" -and $_.FriendlyName -notmatch "SudoMaker")
@@ -55,21 +62,25 @@ if (Test-Path $vddInf) {
         } else {
             & pnputil.exe /add-driver $vddInf /install 2>&1 | Out-Null
         }
-        $vddDevs = Get-PnpDevice -Class Display -ErrorAction SilentlyContinue | Where-Object {
-            $_.InstanceId -match "MTTVDD" -or ($_.FriendlyName -match "Virtual Display Driver" -and $_.FriendlyName -notmatch "SudoMaker")
-        }
     }
 
-    # Keep the Virtual Display Driver permanently enabled in Device Manager so runtime
-    # Extend Screen toggles attach/detach the virtual monitor via CCD with zero UAC prompts.
-    foreach ($dev in $vddDevs) {
-        if ($dev.Problem -eq "CM_PROB_DISABLED" -or $dev.Status -ne "OK") {
-            Enable-PnpDevice -InstanceId $dev.InstanceId -Confirm:$false -ErrorAction SilentlyContinue | Out-Null
-        }
-    }
-    $appExe = Join-Path (Split-Path -Parent $driversDir) "goggles-link.exe"
+    # Disable Root\MttVDD right away so Windows Display Settings shows NO second monitor
+    # while idle; GogglesLinkVdd service enables it only while DJI Goggles 3 are connected.
     if (Test-Path $appExe) {
-        & $appExe --enable-vdd 2>&1 | Out-Null
+        & $appExe --disable-vdd 2>&1 | Out-Null
+
+        # Register and start the GogglesLinkVdd Windows Service (runs as LocalSystem -> zero UAC)
+        $binPath = "`"$appExe`" --vdd-service"
+        $svcExists = (& sc.exe query GogglesLinkVdd 2>&1 | Out-String) -match "SERVICE_NAME"
+        if ($svcExists) {
+            & sc.exe config GogglesLinkVdd binPath= $binPath start= auto DisplayName= "Goggles Link Virtual Display Helper" 2>&1 | Out-Null
+        } else {
+            & sc.exe create GogglesLinkVdd binPath= $binPath start= auto DisplayName= "Goggles Link Virtual Display Helper" 2>&1 | Out-Null
+        }
+        & sc.exe description GogglesLinkVdd "Spawns and removes the 100 Hz Goggles Link virtual display only while DJI Goggles 3 are connected." 2>&1 | Out-Null
+        & sc.exe start GogglesLinkVdd 2>&1 | Out-Null
+
+        # Also bind WinUSB to any currently connected DJI Goggles 3 interfaces during setup
         & $appExe --bind-connected-usb 2>&1 | Out-Null
     }
 }

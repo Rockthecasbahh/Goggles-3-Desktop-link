@@ -1,26 +1,33 @@
 #![cfg(target_os = "windows")]
-//! Windows monitor enumeration & 100 Hz Virtual Display Driver (Extend Screen).
+//! Windows monitor enumeration & plug-and-play 100 Hz Virtual Display Driver.
 //!
 //! Mirror Screen lets the user pick any connected physical display.
-//! Extend Screen keeps the signed Virtual Display Driver (MttVDD) device enabled
-//! once (installed by the elevated installer) and dynamically attaches/detaches
-//! its 1920x1080 @ 100 Hz monitor in Windows' display topology using non-elevated
-//! Win32 CCD (`QueryDisplayConfig` / `SetDisplayConfig`) APIs — zero UAC prompts
-//! and zero `pnputil` calls at runtime.
+//! Extend Screen keeps `Root\MttVDD` **disabled** when idle so Windows Display
+//! Settings shows only physical monitors (zero ghost monitor). When DJI Goggles 3
+//! connect in Extend Screen mode, `VirtualDisplayGuard::activate_100hz()`
+//! acquires a hold on the `GogglesLinkVdd` Windows Service (`\\.\pipe\GogglesLinkVdd`)
+//! with **zero UAC prompts** to enable the `1920x1080 @ 100 Hz` virtual monitor.
+//! When the goggles disconnect, the user stops streaming, or the app closes/crashes,
+//! the pipe closes and `GogglesLinkVdd` immediately disables `Root\MttVDD` again.
 
 use std::ffi::OsString;
+use std::fs::OpenOptions;
+use std::io::{BufRead, BufReader, Write};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use log::{info, warn};
 use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
-    CM_Enable_DevNode, CM_Get_DevNode_Status, SetupDiCallClassInstaller,
+    CM_Disable_DevNode, CM_Enable_DevNode, CM_Get_DevNode_Status, SetupDiCallClassInstaller,
     SetupDiCreateDeviceInfoList, SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInfo,
     SetupDiGetClassDevsW, SetupDiGetDeviceInstanceIdW, SetupDiGetDeviceRegistryPropertyW,
-    SetupDiOpenDeviceInfoW, SetupDiSetClassInstallParamsW, DICS_ENABLE, DICS_FLAG_GLOBAL,
-    DIF_PROPERTYCHANGE, DIGCF_ALLCLASSES, DIGCF_PRESENT, HDEVINFO, SPDRP_DEVICEDESC,
-    SPDRP_HARDWAREID, SP_CLASSINSTALL_HEADER, SP_DEVINFO_DATA, SP_PROPCHANGE_PARAMS,
+    SetupDiOpenDeviceInfoW, SetupDiSetClassInstallParamsW, DICS_DISABLE, DICS_ENABLE,
+    DICS_FLAG_GLOBAL, DIF_PROPERTYCHANGE, DIGCF_ALLCLASSES, DIGCF_PRESENT, HDEVINFO,
+    SPDRP_DEVICEDESC, SPDRP_HARDWAREID, SP_CLASSINSTALL_HEADER, SP_DEVINFO_DATA,
+    SP_PROPCHANGE_PARAMS,
 };
 use windows_sys::Win32::Devices::Display::{
     DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QueryDisplayConfig, SetDisplayConfig,
@@ -30,18 +37,41 @@ use windows_sys::Win32::Devices::Display::{
     QDC_ALL_PATHS, QDC_ONLY_ACTIVE_PATHS, SDC_ALLOW_CHANGES, SDC_APPLY, SDC_SAVE_TO_DATABASE,
     SDC_TOPOLOGY_EXTEND, SDC_USE_SUPPLIED_DISPLAY_CONFIG,
 };
-use windows_sys::Win32::Foundation::{BOOL, ERROR_INSUFFICIENT_BUFFER, INVALID_HANDLE_VALUE, LPARAM, RECT, TRUE};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, GetLastError, LocalFree, BOOL, ERROR_INSUFFICIENT_BUFFER, ERROR_PIPE_CONNECTED,
+    HANDLE, HLOCAL, INVALID_HANDLE_VALUE, LPARAM, NO_ERROR, RECT, TRUE,
+};
 use windows_sys::Win32::Graphics::Gdi::{
     ChangeDisplaySettingsExW, EnumDisplayDevicesW, EnumDisplayMonitors, EnumDisplaySettingsW,
     GetMonitorInfoW, CDS_UPDATEREGISTRY, DEVMODEW, DISP_CHANGE_SUCCESSFUL, DISPLAY_DEVICEW,
     DISPLAY_DEVICE_ACTIVE, DM_DISPLAYFREQUENCY, DM_PELSHEIGHT, DM_PELSWIDTH, ENUM_CURRENT_SETTINGS,
     HDC, HMONITOR, MONITORINFOEXW,
 };
+use windows_sys::Win32::Security::Authorization::{
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+};
+use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
+use windows_sys::Win32::Storage::FileSystem::{
+    FlushFileBuffers, ReadFile, WriteFile, PIPE_ACCESS_DUPLEX,
+};
+use windows_sys::Win32::System::Pipes::{
+    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE,
+    PIPE_WAIT,
+};
+use windows_sys::Win32::System::Services::{
+    RegisterServiceCtrlHandlerExW, SetServiceStatus, StartServiceCtrlDispatcherW,
+    SERVICE_ACCEPT_SHUTDOWN, SERVICE_ACCEPT_STOP, SERVICE_CONTROL_INTERROGATE,
+    SERVICE_CONTROL_SHUTDOWN, SERVICE_CONTROL_STOP, SERVICE_RUNNING, SERVICE_START_PENDING,
+    SERVICE_STATUS, SERVICE_STATUS_HANDLE, SERVICE_STOPPED, SERVICE_STOP_PENDING,
+    SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS,
+};
 use windows_sys::Win32::UI::Shell::IsUserAnAdmin;
 
 pub const WIDTH: u32 = 1920;
 pub const HEIGHT: u32 = 1080;
 pub const REFRESH_HZ: u32 = 100;
+pub const VDD_PIPE_NAME: &str = r"\\.\pipe\GogglesLinkVdd";
+const VDD_SERVICE_NAME: &str = "GogglesLinkVdd";
 
 const MONITORINFOF_PRIMARY: u32 = 1;
 const DISPLAYCONFIG_PATH_ACTIVE: u32 = 0x0000_0001;
@@ -318,26 +348,45 @@ fn find_vdd_device() -> Option<VddDevice> {
     found
 }
 
-/// Check whether the MttVDD Virtual Display Driver is installed and enabled (ready for zero-prompt Extend Screen).
+/// Returns `true` if `GogglesLinkVdd` helper service pipe responds to `PING`.
+pub fn is_vdd_service_available() -> bool {
+    let Ok(mut f) = OpenOptions::new().read(true).write(true).open(VDD_PIPE_NAME) else {
+        return false;
+    };
+    if f.write_all(b"PING\n").is_err() {
+        return false;
+    }
+    let _ = f.flush();
+    let mut line = String::new();
+    let mut reader = BufReader::new(f);
+    reader.read_line(&mut line).is_ok() && line.trim_end() == "OK"
+}
+
+/// Check whether the MttVDD Virtual Display Driver is installed and ready for zero-prompt Extend Screen
+/// (via the `GogglesLinkVdd` service, an already-started device, or elevated privileges).
 pub fn is_virtual_driver_installed() -> bool {
-    find_vdd_device().map(|d| d.started).unwrap_or(false)
+    let Some(vdd) = find_vdd_device() else {
+        return false;
+    };
+    vdd.started || is_vdd_service_available() || unsafe { IsUserAnAdmin() } != 0
 }
 
-/// Check whether the MttVDD Virtual Display Driver is installed but currently disabled in Device Manager.
+/// Check whether MttVDD is installed and disabled while the `GogglesLinkVdd` helper service is not running.
 pub fn is_virtual_driver_disabled() -> bool {
-    find_vdd_device()
-        .map(|d| !d.started && d.disabled)
-        .unwrap_or(false)
+    let Some(vdd) = find_vdd_device() else {
+        return false;
+    };
+    !vdd.started && vdd.disabled && !is_vdd_service_available() && unsafe { IsUserAnAdmin() } == 0
 }
 
-/// Enable the MttVDD device node in-process via SetupAPI + CfgMgr32.
-/// Intended for elevated setup (`goggles-link.exe --enable-vdd` or when already admin).
-/// Never spawns UAC or `pnputil.exe`.
-pub fn enable_vdd_device() -> Result<(), String> {
+fn set_vdd_device_enabled(enable: bool) -> Result<(), String> {
     let vdd = find_vdd_device().ok_or_else(|| {
         "Virtual Display Driver (Root\\MttVDD) is not installed.".to_string()
     })?;
-    if vdd.started {
+    if enable && vdd.started {
+        return Ok(());
+    }
+    if !enable && vdd.disabled {
         return Ok(());
     }
 
@@ -362,7 +411,7 @@ pub fn enable_vdd_device() -> Result<(), String> {
                 cbSize: std::mem::size_of::<SP_CLASSINSTALL_HEADER>() as u32,
                 InstallFunction: DIF_PROPERTYCHANGE,
             },
-            StateChange: DICS_ENABLE,
+            StateChange: if enable { DICS_ENABLE } else { DICS_DISABLE },
             Scope: DICS_FLAG_GLOBAL,
             HwProfile: 0,
         };
@@ -377,7 +426,13 @@ pub fn enable_vdd_device() -> Result<(), String> {
         {
             let _ = unsafe { SetupDiCallClassInstaller(DIF_PROPERTYCHANGE, h, &dd) };
         }
-        let _ = unsafe { CM_Enable_DevNode(dd.DevInst, 0) };
+        unsafe {
+            if enable {
+                let _ = CM_Enable_DevNode(dd.DevInst, 0);
+            } else {
+                let _ = CM_Disable_DevNode(dd.DevInst, 0);
+            }
+        }
         Ok(())
     })();
 
@@ -387,17 +442,299 @@ pub fn enable_vdd_device() -> Result<(), String> {
     res?;
 
     for _ in 0..20 {
-        if find_vdd_device().map(|d| d.started).unwrap_or(false) {
-            return Ok(());
+        if let Some(cur) = find_vdd_device() {
+            if (enable && cur.started) || (!enable && !cur.started) {
+                return Ok(());
+            }
         }
         std::thread::sleep(Duration::from_millis(200));
     }
 
     Err(format!(
-        "Virtual Display Driver ({}) did not start after enabling",
-        vdd.instance_id
+        "Virtual Display Driver ({}) did not {} in time",
+        vdd.instance_id,
+        if enable { "start" } else { "disable" }
     ))
 }
+
+/// Enable the MttVDD device node in-process via SetupAPI + CfgMgr32 (requires Admin / LocalSystem).
+pub fn enable_vdd_device() -> Result<(), String> {
+    set_vdd_device_enabled(true)
+}
+
+/// Disable the MttVDD device node in-process via SetupAPI + CfgMgr32 (requires Admin / LocalSystem).
+pub fn disable_vdd_device() -> Result<(), String> {
+    set_vdd_device_enabled(false)
+}
+
+// ── GogglesLinkVdd Windows Service & Pipe Hold ───────────────────────────────
+
+static SERVICE_STOP: AtomicBool = AtomicBool::new(false);
+static ACTIVE_PIPE_HOLDS: AtomicUsize = AtomicUsize::new(0);
+static SERVICE_STATUS_HANDLE_VAL: OnceLock<usize> = OnceLock::new();
+
+fn report_service_state(state: u32, wait_hint: u32) {
+    let Some(&raw) = SERVICE_STATUS_HANDLE_VAL.get() else {
+        return;
+    };
+    let handle = raw as SERVICE_STATUS_HANDLE;
+    if handle.is_null() {
+        return;
+    }
+    let accepted = if state == SERVICE_RUNNING {
+        SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN
+    } else {
+        0
+    };
+    let status = SERVICE_STATUS {
+        dwServiceType: SERVICE_WIN32_OWN_PROCESS,
+        dwCurrentState: state,
+        dwControlsAccepted: accepted,
+        dwWin32ExitCode: NO_ERROR,
+        dwServiceSpecificExitCode: 0,
+        dwCheckPoint: 0,
+        dwWaitHint: wait_hint,
+    };
+    unsafe {
+        SetServiceStatus(handle, &status);
+    }
+}
+
+unsafe extern "system" fn service_ctrl_handler(
+    control: u32,
+    _event_type: u32,
+    _event_data: *mut core::ffi::c_void,
+    _context: *mut core::ffi::c_void,
+) -> u32 {
+    match control {
+        SERVICE_CONTROL_STOP | SERVICE_CONTROL_SHUTDOWN => {
+            SERVICE_STOP.store(true, Ordering::Relaxed);
+            report_service_state(SERVICE_STOP_PENDING, 3000);
+            // Wake ConnectNamedPipe immediately by opening a dummy connection.
+            let _ = OpenOptions::new().read(true).write(true).open(VDD_PIPE_NAME);
+            NO_ERROR
+        }
+        SERVICE_CONTROL_INTERROGATE => NO_ERROR,
+        _ => NO_ERROR,
+    }
+}
+
+fn write_pipe_line(pipe: HANDLE, line: &str) {
+    let bytes = line.as_bytes();
+    let mut written = 0u32;
+    unsafe {
+        let _ = WriteFile(
+            pipe,
+            bytes.as_ptr(),
+            bytes.len() as u32,
+            &mut written,
+            std::ptr::null_mut(),
+        );
+        let _ = FlushFileBuffers(pipe);
+    }
+}
+
+fn read_pipe_line(pipe: HANDLE) -> Option<String> {
+    let mut out = Vec::with_capacity(64);
+    let mut byte = [0u8; 1];
+    loop {
+        let mut read = 0u32;
+        let ok = unsafe { ReadFile(pipe, byte.as_mut_ptr(), 1, &mut read, std::ptr::null_mut()) };
+        if ok == 0 || read == 0 {
+            if out.is_empty() {
+                return None;
+            }
+            break;
+        }
+        if byte[0] == b'\n' {
+            break;
+        }
+        if byte[0] != b'\r' && out.len() < 256 {
+            out.push(byte[0]);
+        }
+    }
+    Some(String::from_utf8_lossy(&out).trim().to_string())
+}
+
+fn handle_pipe_client(pipe_raw: usize) {
+    let pipe = pipe_raw as HANDLE;
+    if let Some(cmd) = read_pipe_line(pipe) {
+        match cmd.as_str() {
+            "PING" => {
+                write_pipe_line(pipe, "OK\n");
+            }
+            "ENABLE" => match enable_vdd_device() {
+                Ok(()) => write_pipe_line(pipe, "OK\n"),
+                Err(e) => write_pipe_line(pipe, &format!("ERR {e}\n")),
+            },
+            "DISABLE" => match disable_vdd_device() {
+                Ok(()) => write_pipe_line(pipe, "OK\n"),
+                Err(e) => write_pipe_line(pipe, &format!("ERR {e}\n")),
+            },
+            "HOLD" => {
+                ACTIVE_PIPE_HOLDS.fetch_add(1, Ordering::SeqCst);
+                match enable_vdd_device() {
+                    Ok(()) => {
+                        write_pipe_line(pipe, "OK\n");
+                        // Hold until client sends RELEASE, closes handle, or crashes (EOF).
+                        while !SERVICE_STOP.load(Ordering::Relaxed) {
+                            match read_pipe_line(pipe) {
+                                Some(msg) if msg == "RELEASE" => break,
+                                Some(_) => continue,
+                                None => break,
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        write_pipe_line(pipe, &format!("ERR {e}\n"));
+                    }
+                }
+                if ACTIVE_PIPE_HOLDS.fetch_sub(1, Ordering::SeqCst) == 1 {
+                    let _ = disable_vdd_device();
+                }
+            }
+            _ => {
+                write_pipe_line(pipe, "ERR unknown command\n");
+            }
+        }
+    }
+    unsafe {
+        let _ = DisconnectNamedPipe(pipe);
+        let _ = CloseHandle(pipe);
+    }
+}
+
+unsafe extern "system" fn service_main(_argc: u32, _argv: *mut windows_sys::core::PWSTR) {
+    let svc_name = to_wide_null(VDD_SERVICE_NAME);
+    let h = RegisterServiceCtrlHandlerExW(
+        svc_name.as_ptr(),
+        Some(service_ctrl_handler),
+        std::ptr::null(),
+    );
+    if h.is_null() {
+        return;
+    }
+    let _ = SERVICE_STATUS_HANDLE_VAL.set(h as usize);
+    report_service_state(SERVICE_START_PENDING, 3000);
+
+    // Ensure no ghost virtual display exists on boot/service startup.
+    let _ = disable_vdd_device();
+    report_service_state(SERVICE_RUNNING, 0);
+    info!("GogglesLinkVdd service running");
+
+    // Grant RW access to SYSTEM (SY), Built-in Admins (BA), and local Interactive Users (IU).
+    let sddl = to_wide_null("D:(A;;GRGW;;;SY)(A;;GRGW;;;BA)(A;;GRGW;;;IU)");
+    let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    let ok_sd = ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        sddl.as_ptr(),
+        SDDL_REVISION_1,
+        &mut sd,
+        std::ptr::null_mut(),
+    );
+    let sa = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: sd,
+        bInheritHandle: 0,
+    };
+    let sa_ptr = if ok_sd != 0 { &sa as *const SECURITY_ATTRIBUTES } else { std::ptr::null() };
+    let pipe_name = to_wide_null(VDD_PIPE_NAME);
+
+    while !SERVICE_STOP.load(Ordering::Relaxed) {
+        let pipe = CreateNamedPipeW(
+            pipe_name.as_ptr(),
+            PIPE_ACCESS_DUPLEX,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+            8,
+            512,
+            512,
+            0,
+            sa_ptr,
+        );
+        if pipe == INVALID_HANDLE_VALUE {
+            std::thread::sleep(Duration::from_millis(250));
+            continue;
+        }
+        let connected = ConnectNamedPipe(pipe, std::ptr::null_mut()) != 0
+            || GetLastError() == ERROR_PIPE_CONNECTED;
+        if !connected || SERVICE_STOP.load(Ordering::Relaxed) {
+            let _ = CloseHandle(pipe);
+            continue;
+        }
+        let pipe_raw = pipe as usize;
+        std::thread::spawn(move || handle_pipe_client(pipe_raw));
+    }
+
+    if !sd.is_null() {
+        LocalFree(sd as HLOCAL);
+    }
+    let _ = disable_vdd_device();
+    report_service_state(SERVICE_STOPPED, 0);
+    info!("GogglesLinkVdd service stopped");
+}
+
+/// Entry point when invoked as the `GogglesLinkVdd` Windows Service (`--vdd-service`).
+pub fn run_vdd_service() -> Result<(), String> {
+    let mut svc_name = to_wide_null(VDD_SERVICE_NAME);
+    let table = [
+        SERVICE_TABLE_ENTRYW {
+            lpServiceName: svc_name.as_mut_ptr(),
+            lpServiceProc: Some(service_main),
+        },
+        SERVICE_TABLE_ENTRYW {
+            lpServiceName: std::ptr::null_mut(),
+            lpServiceProc: None,
+        },
+    ];
+    let ok = unsafe { StartServiceCtrlDispatcherW(table.as_ptr()) };
+    if ok == 0 {
+        return Err(format!(
+            "StartServiceCtrlDispatcherW failed with error {}",
+            unsafe { GetLastError() }
+        ));
+    }
+    Ok(())
+}
+
+struct PipeHold(Option<std::fs::File>);
+
+impl PipeHold {
+    fn acquire() -> Result<Self, String> {
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(VDD_PIPE_NAME)
+            .map_err(|e| format!("cannot connect to GogglesLinkVdd service: {e}"))?;
+        file.write_all(b"HOLD\n")
+            .map_err(|e| format!("GogglesLinkVdd write failed: {e}"))?;
+        file.flush().ok();
+
+        let dup = file
+            .try_clone()
+            .map_err(|e| format!("GogglesLinkVdd handle clone failed: {e}"))?;
+        let mut reader = BufReader::new(dup);
+        let mut resp = String::new();
+        reader
+            .read_line(&mut resp)
+            .map_err(|e| format!("GogglesLinkVdd response failed: {e}"))?;
+        let trimmed = resp.trim_end();
+        if trimmed == "OK" {
+            Ok(PipeHold(Some(file)))
+        } else {
+            Err(trimmed.strip_prefix("ERR ").unwrap_or(trimmed).to_string())
+        }
+    }
+}
+
+impl Drop for PipeHold {
+    fn drop(&mut self) {
+        if let Some(mut f) = self.0.take() {
+            let _ = f.write_all(b"RELEASE\n");
+            let _ = f.flush();
+        }
+    }
+}
+
+// ── CCD Display Configuration Helpers ────────────────────────────────────────
 
 fn query_ccd_paths(flags: u32) -> Result<Vec<DISPLAYCONFIG_PATH_INFO>, String> {
     let mut num_paths = 0u32;
@@ -407,8 +744,10 @@ fn query_ccd_paths(flags: u32) -> Result<Vec<DISPLAYCONFIG_PATH_INFO>, String> {
         if rc != 0 {
             return Err(format!("GetDisplayConfigBufferSizes failed with error {rc}"));
         }
-        let mut paths: Vec<DISPLAYCONFIG_PATH_INFO> = vec![unsafe { std::mem::zeroed() }; num_paths as usize];
-        let mut modes: Vec<DISPLAYCONFIG_MODE_INFO> = vec![unsafe { std::mem::zeroed() }; num_modes as usize];
+        let mut paths: Vec<DISPLAYCONFIG_PATH_INFO> =
+            vec![unsafe { std::mem::zeroed() }; num_paths as usize];
+        let mut modes: Vec<DISPLAYCONFIG_MODE_INFO> =
+            vec![unsafe { std::mem::zeroed() }; num_modes as usize];
         let rc = unsafe {
             QueryDisplayConfig(
                 flags,
@@ -582,12 +921,13 @@ fn attach_virtual_display_via_ccd(vdd_id_hash: Option<&str>) -> Result<(), Strin
         warn!("SetDisplayConfig(attach MttVDD) returned {rc}, falling back to SDC_TOPOLOGY_EXTEND");
         ensure_extend_topology();
     } else {
-        info!("Attached Virtual Display Driver monitor via CCD (no elevation)");
+        info!("Attached Virtual Display Driver monitor via CCD");
     }
     Ok(())
 }
 
 /// Detach any active MttVDD virtual display path from the Windows desktop topology (no UAC).
+#[allow(dead_code)]
 pub fn detach_virtual_displays() -> Result<(), String> {
     let vdd_hash = find_vdd_device().map(|d| d.instance_id.replace('\\', "#").to_ascii_lowercase());
     let active_paths = query_ccd_paths(QDC_ONLY_ACTIVE_PATHS)?;
@@ -597,11 +937,7 @@ pub fn detach_virtual_displays() -> Result<(), String> {
         .filter(|p| !is_mttvdd_path(p, vdd_hash.as_deref()))
         .collect();
 
-    if kept.len() == active_paths.len() {
-        return Ok(());
-    }
-    if kept.is_empty() {
-        warn!("Refusing to detach the only active display");
+    if kept.len() == active_paths.len() || kept.is_empty() {
         return Ok(());
     }
 
@@ -651,10 +987,11 @@ fn ensure_1080p_100hz(device_name: &str) -> bool {
     }
 }
 
-/// RAII guard that attaches the 1920x1080 @ 100 Hz virtual extended monitor
-/// via non-elevated CCD APIs and detaches it again when dropped.
+/// RAII guard that spawns the 1920x1080 @ 100 Hz virtual extended monitor when
+/// goggles connect and removes it completely from Windows Display Settings when dropped.
 pub struct VirtualDisplayGuard {
-    detach_on_drop: bool,
+    pipe_hold: Option<PipeHold>,
+    disable_in_process: bool,
 }
 
 impl VirtualDisplayGuard {
@@ -668,7 +1005,13 @@ impl VirtualDisplayGuard {
                 .into_iter()
                 .find(|m| m.device_name == existing.device_name)
                 .unwrap_or(existing);
-            return Ok((VirtualDisplayGuard { detach_on_drop: false }, refreshed));
+            return Ok((
+                VirtualDisplayGuard {
+                    pipe_hold: None,
+                    disable_in_process: false,
+                },
+                refreshed,
+            ));
         }
 
         let vdd = find_vdd_device().ok_or_else(|| {
@@ -676,27 +1019,36 @@ impl VirtualDisplayGuard {
                 .to_string()
         })?;
 
+        let mut pipe_hold: Option<PipeHold> = None;
+        let mut disable_in_process = false;
+
         if !vdd.started {
-            if unsafe { IsUserAnAdmin() } != 0 {
+            if is_vdd_service_available() {
+                info!("Enabling Virtual Display Driver ({}) via GogglesLinkVdd service...", vdd.instance_id);
+                pipe_hold = Some(PipeHold::acquire()?);
+            } else if unsafe { IsUserAnAdmin() } != 0 {
                 info!("Enabling Virtual Display Driver ({}) in-process...", vdd.instance_id);
                 enable_vdd_device()?;
+                disable_in_process = true;
             } else {
                 return Err(
-                    "Virtual Display Driver is currently disabled in Windows Device Manager. \
-                     Run GogglesLink-Setup.exe once (or enable 'Virtual Display Driver' in Device Manager) \
-                     — after that, Extend Screen toggles instantly with no admin prompt."
+                    "GogglesLinkVdd helper service is not running. Install or repair Goggles Link using \
+                     GogglesLink-Setup.exe once so Extend Screen can spawn the virtual monitor automatically \
+                     with no admin prompt."
                         .to_string(),
                 );
             }
         }
 
+        // Allow Windows to attach the Indirect Display output before ensuring Extend topology.
+        std::thread::sleep(Duration::from_millis(600));
         let vdd_hash = vdd.instance_id.replace('\\', "#").to_ascii_lowercase();
-        attach_virtual_display_via_ccd(Some(&vdd_hash))?;
+        let _ = attach_virtual_display_via_ccd(Some(&vdd_hash));
 
-        let deadline = Instant::now() + Duration::from_secs(8);
+        let deadline = Instant::now() + Duration::from_secs(10);
         let mut retried = false;
         while Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(300));
+            std::thread::sleep(Duration::from_millis(350));
             let now = enumerate_monitors();
             let candidate = now
                 .iter()
@@ -716,26 +1068,36 @@ impl VirtualDisplayGuard {
                     .unwrap_or(mon);
                 info!("Virtual display ready: {}", final_mon.label);
                 return Ok((
-                    VirtualDisplayGuard { detach_on_drop: true },
+                    VirtualDisplayGuard {
+                        pipe_hold,
+                        disable_in_process,
+                    },
                     final_mon,
                 ));
             }
-            if !retried && deadline.saturating_duration_since(Instant::now()) < Duration::from_secs(5) {
+            if !retried && deadline.saturating_duration_since(Instant::now()) < Duration::from_secs(6) {
                 retried = true;
                 let _ = attach_virtual_display_via_ccd(Some(&vdd_hash));
             }
         }
 
-        let _ = detach_virtual_displays();
-        Err("Virtual Display Driver did not bring up an extended monitor within 8 seconds".to_string())
+        drop(pipe_hold);
+        if disable_in_process {
+            let _ = disable_vdd_device();
+        }
+        Err("Virtual Display Driver did not bring up an extended monitor within 10 seconds".to_string())
     }
 }
 
 impl Drop for VirtualDisplayGuard {
     fn drop(&mut self) {
-        if self.detach_on_drop {
-            if let Err(e) = detach_virtual_displays() {
-                warn!("Could not detach virtual display: {e}");
+        if self.pipe_hold.take().is_some() {
+            info!("Releasing Virtual Display Driver hold (removing second monitor)...");
+        }
+        if self.disable_in_process {
+            info!("Disabling Virtual Display Driver (removing second monitor)...");
+            if let Err(e) = disable_vdd_device() {
+                warn!("Could not disable virtual display: {e}");
             }
         }
     }

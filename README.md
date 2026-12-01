@@ -87,9 +87,9 @@ The Windows release is a **single standalone installer (`GogglesLink-Setup.exe`)
 - `goggles-link.exe` — static `libusb-1.0` + embedded `natartos` receiver + `goggles_splash_proxy` + glassmorphic `egui` GUI + Windows notification-area tray icon
 - `lib\ffmpeg.exe` — DXGI Desktop Duplication (`ddagrab`) + `gdigrab`, with `h264_nvenc`, `h264_amf`, `h264_qsv`, and `libx264`
 - `lib\adb.exe` (+ `AdbWinApi.dll`, `AdbWinUsbApi.dll`, `libwinpthread-1.dll`)
-- `drivers\vdd\` — signed **Virtual Display Driver (`MttVDD` 25.7.23)** configured for `1920×1080 @ 100 Hz` (`C:\VirtualDisplayDriver\vdd_settings.xml`), with its SignPath certificate imported into `LocalMachine\TrustedPublisher` and device enabled once during setup
+- `drivers\vdd\` — signed **Virtual Display Driver (`MttVDD` 25.7.23)** configured for `1920×1080 @ 100 Hz` (`C:\VirtualDisplayDriver\vdd_settings.xml`), with its SignPath certificate imported into `LocalMachine\TrustedPublisher`
+- **`GogglesLinkVdd` Plug-and-Play Helper Service** — registered once by the installer; keeps `Root\MttVDD` **disabled while idle** (so Windows Display Settings shows zero ghost monitor), spawns the `1920×1080 @ 100 Hz` virtual monitor **only while DJI Goggles 3 are connected in Extend Screen mode**, and removes it the instant you disconnect, unplug USB‑C, or exit — with **zero UAC prompts**
 - `drivers\dji-goggles3-winusb.inf` + automatic WinUSB binding for connected goggles (`--bind-connected-usb`) + `%USERPROFILE%\.android\adb_usb.ini` (`0x2CA3`) registration
-- **Zero Post-Install UAC Prompts for Extend Screen:** At runtime, Goggles Link keeps `MttVDD` enabled in Device Manager and dynamically attaches/detaches the `1920×1080 @ 100 Hz` virtual monitor via non-elevated Win32 CCD APIs (`QueryDisplayConfig` / `SetDisplayConfig`), eliminating `pnputil` UAC popups when toggling Extend Screen.
 
 ### Install & Run (Windows 10 / 11 x64)
 1. Download **`GogglesLink-Setup.exe`** from [Releases](https://github.com/Rockthecasbahh/Goggles-3-Desktop-link/releases/tag/v0.1.0) and run it (accept the single installer UAC prompt; tip: plug in & power on your goggles during install if you also want WinUSB pre-bound right away).
