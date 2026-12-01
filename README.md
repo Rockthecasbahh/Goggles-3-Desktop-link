@@ -23,27 +23,6 @@ PC (Windows or Linux) ──► USB-C (DUML) ──► Enable temporary ADB root
 
 ---
 
-## What's New in the Revamp
-
-### Glassmorphic HUD & System Tray Integration
-- **Timed Scenic Slideshow Backdrop:** Full-bleed crossfading photography backdrop (4 embedded Pixabay photos with subtle bottom-right author credits).
-- **Left Vertical Navigation Rail:** Clean procedural vector icons for **Status**, **Display**, **Transmission**, and **Settings** with warm-amber active highlights.
-- **Responsive Frosted-Glass Cards:** Vertically stacked, wrapping cards inside a scrollable main panel (`520×380` minimum window size) plus a floating bottom-right live status card and quick action badge.
-- **Minimize-to-Tray (Windows & Linux):** Minimizing the window tucks Goggles Link into the Windows notification area (`tray-icon`) or Linux `StatusNotifierItem` tray (`ksni`). Click the tray icon to restore or right-click to quit.
-
-### In-Goggles Animated Splash Screens & Auto-Reconnect
-- **Instant `CONNECTING` Splash:** As soon as the PC opens the TCP stream (`stream.rs`), Goggles Link immediately feeds an embedded `1920×1080` animated 20 fps easy-ease H.264 stream (`connecting.h264`) while desktop capture and the hardware H.264 encoder warm up.
-- **USB-Aware `RECONNECTING` / `DISCONNECTED` Proxy (`goggles_splash_proxy`):** A tiny static `aarch64` loopback proxy runs on the goggles (`127.0.0.1:42421` -> `eyepiece_bridge` `127.0.0.1:42420`). If the PC stream disconnects or the USB‑C cable is unplugged mid-flight/mid-session:
-  - **Cable still connected (`UDC` / `android_usb` configured):** Plays the animated orange **RECONNECTING** splash while the PC app automatically recovers via fast-path `adb forward` (without restarting `dji_glasses`).
-  - **Cable unplugged:** Switches dynamically to the red **DISCONNECTED** splash, then transitions back to **RECONNECTING** and resumes live video the instant USB‑C is plugged back in.
-  - **Clean exit on goggles:** Long-hold the **Back** button on the goggles at any time to exit cleanly back to the DJI menu.
-
-| Connecting (PC Warming Up) | Reconnecting (USB‑C Connected) | Disconnected (USB‑C Unplugged) |
-| :---: | :---: | :---: |
-| ![Connecting Splash](packaging/splash/connecting.png) | ![Reconnecting Splash](packaging/splash/reconnecting.png) | ![Disconnected Splash](packaging/splash/disconnected.png) |
-
----
-
 ## What Is Injected Into the Goggles & What Remains
 
 Goggles Link is designed to be safe and non-destructive — it **never writes to `/system`** and **never modifies firmware partitions**.
