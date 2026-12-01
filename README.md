@@ -11,6 +11,18 @@ PC (Windows or Linux) ──► USB-C (DUML) ──► Enable temporary ADB root
 
 ---
 
+## Desktop Interface & Quick Connect
+
+| Status & One-Click Connect | Display Mode (Mirror / 100 Hz Extend) |
+| :---: | :---: |
+| ![Goggles Link Status Tab](docs/images/ui-status.png) | ![Goggles Link Display Tab](docs/images/ui-display.png) |
+
+1. **Plug in & Power On:** Connect your **DJI Goggles 3** via a USB‑C data cable and power them on. Under **HEADSET USB** on the **Status** tab, confirm the headset is detected (**Goggles 3 Connected (USB-C)** or **Service Mode Ready (ADB)**).
+2. **Choose Mirror or Extend Screen:** Open the **Display** tab (or click **Change ›**) to pick **Mirror Screen** (stream an existing monitor) or **Extend Screen** (spawn a virtual `1920×1080 @ 100 Hz` second monitor only while connected), and optionally enable **Head Tracking (Opentrack)**.
+3. **Toggle On to Connect:** Return to **Status** and flip the **Start Goggles Link** switch (or click the floating bottom-right status badge). Goggles Link enters temporary service mode, displays the animated **CONNECTING** splash inside the goggles, and starts streaming live desktop video.
+
+---
+
 ## What's New in the Revamp
 
 ### Glassmorphic HUD & System Tray Integration

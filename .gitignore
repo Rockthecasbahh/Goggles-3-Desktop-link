@@ -22,3 +22,4 @@
 !packaging/icon/*.ico
 !packaging/splash/*.h264
 !packaging/splash/*.png
+!docs/images/*.png
